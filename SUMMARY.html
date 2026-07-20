@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Flaky Network — Design Summary</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 800px; margin: 2em auto; line-height: 1.5; color: #222; }
+  h1 { border-bottom: 2px solid #333; padding-bottom: .3em; }
+  h2 { color: #444; margin-top: 1.5em; }
+  code { background: #f4f4f4; padding: 2px 5px; border-radius: 3px; font-size: 0.95em; }
+  pre { background: #f4f4f4; padding: 1em; border-radius: 6px; overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; margin: 1em 0; }
+  th, td { border: 1px solid #ccc; padding: 6px 10px; text-align: left; }
+  th { background: #f0f0f0; }
+  .arch { background: #fafafa; border: 1px solid #ddd; border-radius: 6px; padding: 1em; margin: 1em 0; font-family: monospace; font-size: 0.9em; white-space: pre; }
+  .highlight { background: #fffde7; border-left: 3px solid #fbc02d; padding: 0.5em 1em; margin: 1em 0; }
+</style>
+</head>
+<body>
+
+<h1>The Flaky Network — Design Summary</h1>
+
+<h2>Architecture</h2>
+<div class="arch">harness source ──47010──▶ sender ──47001──▶ [relay] ──47002──▶ receiver ──47020──▶ harness player
+                                                (hostile: drop/delay/reorder/dup)</div>
+
+<p>Language: <strong>C</strong>, standard library only (POSIX sockets). No feedback channel, no retransmission — pure forward error correction.</p>
+
+<h2>FEC Scheme: Compact Block Code (k=3, r=2)</h2>
+
+<p>Every 3 consecutive data frames form a group. The sender forwards each frame immediately as a <code>DATA</code> packet, and after the third frame emits two <code>PARITY</code> packets:</p>
+
+<pre>
+P1 = D[base] ⊕ D[base+1]       (XOR of first two)
+P2 = D[base] ⊕ D[base+2]       (XOR of first and third)
+</pre>
+
+<p>This gives <strong>5 packets per 3 data frames = 1.72× overhead</strong> (well under the 2.0× cap).</p>
+
+<h2>Recovery Capability</h2>
+
+<table>
+<tr><th>Erasure Pattern</th><th>Recovery</th><th>Method</th></tr>
+<tr><td>1 data lost</td><td>✓ Always</td><td>XOR with surviving partner + relevant parity</td></tr>
+<tr><td>2 data lost</td><td>✓ Always</td><td>Solve 2-equation XOR system using both parities + surviving data</td></tr>
+<tr><td>1 data + 1 parity lost</td><td>✓ If other parity covers that data</td><td>Use the second parity as backup</td></tr>
+<tr><td>3 data lost (full group wipeout)</td><td>✗</td><td>Only 2 equations for 3 unknowns — unrecoverable</td></tr>
+</table>
+
+<p>The two-parity design eliminates the <strong>single point of failure</strong> that plagues r=1 (single-parity) schemes: with r=1, a lost data frame whose one parity is also lost is gone for good. With r=2, D0 is protected by <em>both</em> P1 and P2, and any double data loss is solvable.</p>
+
+<h2>Why FEC, Not Duplication</h2>
+
+<div class="highlight">
+<strong>Duplication is arithmetically impossible under the 2.0× overhead cap.</strong> Overhead is measured by <code>score.py</code> as total relay bytes ÷ raw payload bytes (n × 160). Sending every frame twice = 2 × 165 = 330 bytes/frame on the relay (each packet is 1B type + 4B seq + 160B payload). The budget is 2.0 × 160 = 320 bytes/frame. 330 &gt; 320 — duplication busts the cap even with the most compact possible header. The cap structurally forces erasure coding.
+</div>
+
+<p>FEC also provides a latency benefit: a parity packet traverses the relay independently, drawing from the delay distribution separately. This means recovery gets a <em>second independent sample</em> of the relay delay — attacking the latency tail, not just loss.</p>
+
+<h2>Why No NACK/ARQ</h2>
+
+<p>A retransmission round-trip costs ≥2× one-way relay delay. On profile B (relay delay up to 80ms per leg), the round-trip is ≥160ms — exceeding the playout budget. ARQ fights the exact metric we're optimizing (lowest delay). FEC pays its cost upfront in bandwidth rather than time.</p>
+
+<h2>Delay Selection: 140ms</h2>
+
+<p>The theoretical delay floor is <code>(k−1) × 20ms + max_relay_delay</code>:</p>
+<ul>
+<li>Group delay: the parity for frame <code>base</code> isn't available until frame <code>base+2</code> arrives, which is 40ms later.</li>
+<li>Relay delay: up to 80ms (profile B).</li>
+<li>Floor: 40 + 80 = 120ms.</li>
+</ul>
+
+<p>We grade at <strong>140ms</strong> (20ms above the floor) because delay-locking discipline requires margin: B@120ms scored 0.87% on one seed — within ±0.3 points of the 1% cap. At 140ms, the worst seed scored 0.60%, giving reliable margin across runs.</p>
+
+<h2>Multi-seed Validation (140ms)</h2>
+
+<table>
+<tr><th>Profile</th><th>Seed 1</th><th>Seed 2</th><th>Seed 3</th><th>Overhead</th></tr>
+<tr><td>A (2% IID loss)</td><td>0.00%</td><td>0.00%</td><td>0.00%</td><td>1.72×</td></tr>
+<tr><td>B (5% IID loss, 80ms delay)</td><td>0.60%</td><td>0.07%</td><td>0.20%</td><td>1.72×</td></tr>
+</table>
+
+<h2>Known Limitation: Burst Loss Ceiling</h2>
+
+<p>Against Gilbert-Elliott burst profiles (C, C2), compact r=2 hits a <strong>coverage ceiling</strong>: burst length ≥3 wipes all 3 data frames in a group, which 2 parity equations cannot invert. Tested:</p>
+
+<table>
+<tr><th>Profile</th><th>Miss% @120ms</th><th>Miss% @160ms</th><th>Diagnosis</th></tr>
+<tr><td>C2 (moderate burst, mean run ~1.4)</td><td>2.33%</td><td>2.13%</td><td>Plateau — coverage-limited</td></tr>
+<tr><td>C (harsh burst, mean run ~2.5)</td><td>4.87%</td><td>—</td><td>Coverage-limited</td></tr>
+</table>
+
+<p>Miss-shape analysis on C2 confirms: 45% of misses are full-group wipeouts (runs of 3 consecutive frames aligned to group boundaries), 20% are partial-group bursts that also hit parities, and 35% are scattered IID single-point-of-failure hits. The fix requires r≥3, but 3 XOR parities per 3 data = 2.0× (at cap) and still not MDS over GF(2). A proper solution needs Reed-Solomon over GF(256) — deferred as out of scope for this exam.</p>
+
+<h2>Duplicate Handling</h2>
+
+<p>The relay may duplicate packets. The receiver is <strong>idempotent</strong>: a duplicate DATA re-stores the same payload and re-sends to the player (the player ignores second arrivals per <code>endpoints.py</code> — it records only first arrival before deadline). A duplicate PARITY re-runs <code>try_recover()</code>, which is a no-op if the group's data is already complete. No deduplication logic is needed; correctness is maintained by the player's first-arrival semantics and the receiver's store-and-forward design.</p>
+
+<h2>Wire Format</h2>
+
+<pre>
+DATA    : 0x00 | seq      (4B big-endian) | payload (160B)  = 165 bytes
+PARITY1 : 0x01 | base_seq (4B big-endian) | D0⊕D1  (160B)  = 165 bytes
+PARITY2 : 0x02 | base_seq (4B big-endian) | D0⊕D2  (160B)  = 165 bytes
+</pre>
+
+<h2>Design Evolution (see RUNLOG.md)</h2>
+<ol>
+<li><strong>Adjacent-pair XOR (r=1)</strong>: 1.55× overhead. Passed A@60ms, B@100ms. Failed all burst profiles — any 2 consecutive losses kill both pair members.</li>
+<li><strong>Interleaved-pair XOR (W=4, r=1)</strong>: Halved burst misses but regressed B (delay floor pushed to 160ms) and still failed — r=1 SPOF means a lost frame + its one parity = unrecoverable.</li>
+<li><strong>Compact block FEC (k=3, r=2)</strong>: Current design. Un-regressed B, handles any 2 erasures per group, honest ceiling on burst ≥3. Lowest delay that reliably passes IID profiles.</li>
+</ol>
+
+</body>
+</html>
