@@ -6,7 +6,7 @@
 
 **Recovery**: Any 1 lost data frame in a group is recovered from the surviving partner + the relevant parity. Any 2 lost data frames are recovered via both parities + the surviving third, by solving the 2-equation XOR system. This eliminates the single-parity SPOF that broke r=1 designs (a lost frame + its one parity = unrecoverable).
 
-**Why FEC, not duplication**: Under the 2.0× overhead cap, byte-level duplication is arithmetically impossible — even with zero-byte headers a duplicate costs 320 B/frame vs the 320 B budget. The cap forces erasure coding. FEC also draws parity delivery from an independent relay-delay sample, attacking the latency tail as well as loss.
+**Why FEC, not duplication**: Under the 2.0× overhead cap, byte-level duplication is arithmetically impossible — sending every frame twice costs 2 × 165 = 330 bytes/frame on the relay, which busts the 320 B/frame budget (2.0 × 160). The cap structurally forces erasure coding. FEC also draws parity delivery from an independent relay-delay sample, attacking the latency tail as well as loss.
 
 **Why no NACK/ARQ**: A feedback round-trip costs ≥2× one-way relay delay (≥40–160ms), which directly fights delay minimization. On high-RTT profiles (B: 80ms max) the round-trip exceeds the playout budget, making ARQ worthless for the metric we're optimizing.
 
